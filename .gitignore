@@ -9,6 +9,7 @@ data/**/*.csv
 data/*.json
 # adb 调试用的截图与界面 dump，不属于源码
 data/*.png
+data/*.jpg
 data/*.xml
 
 # 进行中的会话指针

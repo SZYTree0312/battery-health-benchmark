@@ -701,6 +701,88 @@ v0.5.5 / v0.5.6 的结论是 `CURRENT_NOW` 读数系统性偏低（∫I/ΔCC ≈
 - 档案卡「合并」把另存的条目并入目标，变「共 3 次体检」；`force-stop` 重启后仍保留 `共 3 次体检`
 - 测试条目与 probe CSV 已清理，原 4 条记录未改动；JVM harness 16 项断言全过
 
+## v0.6.0：小米超级岛充电监测（负载下实时看净功率）
+
+插着电打游戏、导航、开热点时，手机自身负载会把净充入功率拉低、把温度抬高；切出去看
+App 又打断手头的事。这一版把充电状态放进**小米超级岛**：主界面电池容量段点
+「充电监测（小米超级岛）」，或 设置 → 测量工具 → 充电监测（超级岛）。
+
+### 做了什么
+
+- **`ChargeIslandActivity`**：大字电池侧净功率 + 电压 / 电流 / 电量 / 温度 + 已监测时长、
+  峰值功率、峰值温度；能力卡列清「系统超级岛 / 焦点通知协议 / 焦点通知权限 /
+  开放平台 App ID / 当前显示通道」，缺哪一项直接写出来。
+- **`ChargeIslandService`**：前台服务带常驻通知（id 1003），把 `miui.focus.param`（JSON）
+  与 `miui.focus.pics`（图标 Bundle）挂到通知 extras，用同一个通知 id 原地更新。
+  亮屏（负载场景）1 秒、息屏 3 秒刷新；拔掉充电器 1 分钟后自动停止并 remove 通知。
+- **`IslandParam.java`**（纯 Java，可脱离 Android 验证）：按官方 param_v2 拼岛参数 ——
+  A 区 `imageTextInfoLeft` 是图标 + 前置小字（亮屏充电 / 充电中 / 已充满 / 未插电）+
+  大字（`17.6W` 或 `100%`）+ 后置小字（电量 / 可拔线）；B 区 `textInfo` 给电流大字 +
+  温度；小岛只放图标；`baseInfo` 给通知栏完整正文；`ticker` / `aodTitle` 给状态栏与息屏。
+  所有 `pic` 引用同一个 `miui.focus.pic_battery` key。更新时 `enableFloat=false`，
+  不每秒弹开大岛。
+- **通知卡片**：标题「充电监测」、subText 状态标签（亮屏负载 / 息屏充电 / 已充满 /
+  未插电）、正文「净功率 · 电流 · 电量 · 温度 · 已监测 mm:ss」。满电时显示
+  `100% · 温度 · 可拔线`，不会再冒出一个假的 0 W「充电功率」。
+- **降级**：`filterWhenNoPermission=false`；不是 HyperOS 3+、没有焦点权限、或未配
+  开放平台 App ID 时，只发普通常驻通知，数值照常每秒刷新 —— 功能都在，只是不上岛。
+
+### 口径不变
+
+- 功率是**电池侧净功率**（`电压 × 电流读数`）：已扣掉机身负载和充电转换损耗，
+  不是充电器标称输出。亮屏负载越大，这个数掉得越明显。
+- 这台机器 `CURRENT_NOW` 读数实测系统性偏低约 16%（∫I/ΔCC ≈ 0.84，见 v0.5.5 / v0.5.6），
+  所以绝对值只作趋势参考；相对变化（掉功率、升温度）可靠。页面与通知都不写「充电器输出」。
+
+### 真机与那道过不去的门槛（2026-12-15，Xiaomi 25113PN0EC / Android 17 / HyperOS 4.0.6）
+
+本机 `persist.sys.feature.island=1`、`notification_focus_protocol=3`，应用进程自己查
+`canShowFocus=true`。**JSON 结构与模板没有问题**：临时不设 App ID 闸门的联调构建里，
+`dumpsys notification` 显示本应用通知 `focusType=PARAMS`，extras 里有 1056 字节的
+`miui.focus.param`（标准 JSON 解析通过、字段齐全），SystemUI 日志：
+
+```
+FocusPlugin: onInflateSuccess 0|com.tree0312.bhbench|1003|null|10565
+FocusPlugin: inflateFinishCallback ... {0|com.tree0312.bhbench|1003|null|10565=true}
+```
+
+**卡在平台鉴权**，不是客户端参数：
+
+```
+XMS: AuthConnectData(packageName=com.tree0312.bhbench, isDebug=false, clientId=null,
+     scope=20032, appType=0), errorCode: -300,
+     errorMsg: Authentication failed because scope mismatch.
+FocusPlugin: onAuthFailed 0|com.tree0312.bhbench|1003|null|10565 com.tree0312.bhbench
+FocusPlugin: removeByKey ...
+```
+
+XMS 返回 `pkgInfos=[HttpPkgInfo(... clientId=null ...)]`、`scopeInfos=[]` ——
+本应用没在 dev.mi.com 注册、没开通「小米超级岛」、没配 `com.xiaomi.xms.APP_ID`，
+设备也没进白名单。第三方应用出岛必须过这一关，root/Xposed 绕过不在本 App 范围内。
+
+所以正式代码加了 `hasXiaomiAppId` 闸门：没配 App ID 时不再挂 focus 参数，避免每次
+通知都打一轮注定失败的鉴权（也会让系统反复 remove / 重建焦点通知），直接走普通常驻通知。
+闸门版真机复查：通知 `focusType=null`、extras 里没有 `miui.focus.param`，logcat 不再出现
+`AuthManager` / `FocusPlugin` 轮询；通知栏卡片正文每秒刷新（`已监测 00:29` 等）。要真正出岛：
+
+1. 在 dev.mi.com 建应用、开通「小米超级岛」服务，通过场景与方案审核；
+2. 平台配置 Release / Debug 签名指纹；
+3. 「设备白名单管理」按 OAID 加测试机（30 天有效，每应用 ≤10 台）；
+4. `AndroidManifest.xml` 的 `<application>` 里填入平台分配的
+   `<meta-data android:name="com.xiaomi.xms.APP_ID" android:value="..." />`（已留注释）；
+5. 重打包。配好后本 App 自动挂上 focus 参数，能力卡「当前显示通道」显示「超级岛 + 常驻通知」。
+
+其余真机项：
+
+- 停止按钮 → 服务记录消失、本包通知数 0；重新开始正常。
+- `adb shell dumpsys battery unplug` 模拟拔线：5 秒后通知正文变
+  `100% · 18.3°C · 等待充电器`、岛参数 `ticker=未插电 · 100%`；63 秒后服务与通知
+  自动清理；`dumpsys battery reset` 恢复。
+- 满电态：大字 `100%`、副文案 `已充满 · 可拔线`、岛 `title=100%`、`frontTitle=已充满`，
+  没有 0 W 假功率。
+- JVM 回归：`tests/test_island_param.py` 直接编译运行 `IslandParam.java`，6 项锁住
+  JSON 结构、pic key 一致、五种状态文案、满电不伪造功率、≤3072 字节、非法强调色回退。
+
 ## 精度
 
 软件方案实际误差 **3–5%**，来源：
@@ -715,11 +797,15 @@ v0.5.5 / v0.5.6 的结论是 `CURRENT_NOW` 读数系统性偏低（∫I/ΔCC ≈
 
 ## 状态
 
-- **App**：v0.5.8 APK 手工打包通过（98780 B）。v0.4 在 Xiaomi 25113PN0EC 上实测过
+- **App**：v0.6.0 APK 手工打包通过（111068 B）。v0.4 在 Xiaomi 25113PN0EC 上实测过
   放电段 93.7% / 6561 mAh、历史列表、单份导出、勾选删除；
   v0.5.1 / v0.5.2 已装该机，显示模式三态、深浅原生配色、状态栏跟随、
   充电器体检页均已跑通；v0.5.3 的唤醒动画、界面两段式、设置页、连续段积分
   对账均已逐屏截图核对。
+  **v0.6.0 的超级岛充电监测已真机核对**：协议 v3、本地焦点开关开、`miui.focus.param`
+  被 SystemUI 接受（`onInflateSuccess`）但平台鉴权 -300 拒绝（未配 App ID），
+  正式版自动降级普通常驻通知；亮屏刷新、满电态、停止、拔线 1 分钟自动停止均通过。
+  真机卡片与参数 JSON 已抓取核查，详见上面 v0.6.0 一节。
   **v0.5.8 的档案合并已在 Xiaomi 25113PN0EC / Android 17 真机核对**：同名更新、
   异名疑似提示、手动合并、重启后 `共 3 次体检` 持久化均正常；测试条目已清理。
   v0.5.7 的库仑计校验也已真机跑通：
@@ -735,14 +821,15 @@ v0.5.5 / v0.5.6 的结论是 `CURRENT_NOW` 读数系统性偏低（∫I/ΔCC ≈
   另未点完：充电器档案有数据态、结果页曲线图排版
 - **adb 通道**：同一台机器实测 sysfs 0/8 全封，`dumpsys` 库仑计可用，
   守护进程跨 adb 连接存活，采样抖动 0.3 ms
-- **analyzer**：`python -m unittest discover -s tests -v` 106 项全过，
+- **analyzer**：`python -m unittest discover -s tests -v` 112 项全过，
   覆盖真机稀疏会话、三份合成数据、无库仑计的稀疏退化、曲线拟合与 SVG 分层、
   充电功率台阶检测与协议档位边界、系统 history 解析与时间对齐、
   连续段积分对账（有偏电流 / 空档隔离 / 短块剔除）、
   未插电拒测（伪造正功率 / 中途拔线 / 旧 CSV 兼容）、
   积分精度对账（完全一致 / 固定偏 / 漂移偏 / 尖峰失收敛 / 空档切块 /
   CSV 往返 / 真机 65 秒夹具 / 库仑计电荷与差分电流轴）、
-  充电器体检库仑计校验（比值 / 量化阈值 / 空档跳过 / 9 列与旧 CSV 兼容）
+  充电器体检库仑计校验（比值 / 量化阈值 / 空档跳过 / 9 列与旧 CSV 兼容）、
+  超级岛参数 JVM 验证（JSON 结构 / pic key / 五种状态 / 大小上限 / 色值回退）
 - 其他厂商机型**未实测**，支持矩阵按驱动路径推断
 
 ## 暂不覆盖 iOS / 鸿蒙
@@ -769,6 +856,7 @@ v0.5.5 / v0.5.6 的结论是 `CURRENT_NOW` 读数系统性偏低（∫I/ΔCC ≈
 - [x] 开 App 唤醒动画（v0.5.3）
 - [x] 充电器体检库仑计交叉校验（v0.5.7）
 - [x] 充电器档案同款重复体检合并更新（v0.5.8）
+- [x] 小米超级岛充电监测：负载下实时净功率 / 电量 / 温度（v0.6.0；出岛需开放平台 App ID）
 - [ ] 充电器指纹库：用多次实测把「功率区间 → 具体型号」校准成个人库
 - [ ] USB 测试仪联动：把抓到的 PD 报文导入，校正反推结果
 - [x] 充电段采集，用充电积分和放电结果交叉校验

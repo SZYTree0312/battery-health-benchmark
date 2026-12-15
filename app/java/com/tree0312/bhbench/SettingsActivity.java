@@ -91,6 +91,11 @@ public class SettingsActivity extends Activity {
         accuracy.view.setOnClickListener(v ->
                 startActivity(new Intent(this, AccuracyActivity.class)));
         tools.addView(accuracy.view);
+        tools.addView(Ui.divider(this, pal));
+        Ui.NavRow island = Ui.navRow(this, pal, "充电监测（超级岛）", "实时净功率");
+        island.view.setOnClickListener(v ->
+                startActivity(new Intent(this, ChargeIslandActivity.class)));
+        tools.addView(island.view);
         root.addView(tools);
 
         // ---- 数据

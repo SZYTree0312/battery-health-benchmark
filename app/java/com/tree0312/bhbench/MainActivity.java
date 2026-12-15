@@ -283,6 +283,15 @@ public class MainActivity extends Activity {
                 startActivity(new Intent(this, HistoryActivity.class)));
         root.addView(Ui.buttonRow(this, S2, btnAnalyze, btnHistory));
 
+        Button btnIsland = Ui.secondary(this, pal, "充电监测（小米超级岛）");
+        btnIsland.setOnClickListener(v ->
+                startActivity(new Intent(this, ChargeIslandActivity.class)));
+        LinearLayout.LayoutParams islandLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        islandLp.topMargin = dp(S2);
+        root.addView(btnIsland, islandLp);
+
         // 「最近一次结果」这张卡撤了：分析按钮直接进结果页，那一屏就是完整结论，
         // 主界面再复述一遍纯属占地方。要看历史去「测量记录」。
         return root;

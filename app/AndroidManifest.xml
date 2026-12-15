@@ -47,12 +47,25 @@
             android:label="积分精度验证"
             android:exported="false" />
         <activity
+            android:name=".ChargeIslandActivity"
+            android:label="充电监测"
+            android:exported="false" />
+        <activity
             android:name=".SettingsActivity"
             android:label="设置"
             android:exported="false" />
 
         <service
             android:name=".SamplerService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- v0.6.0 超级岛充电监测：常驻通知 + miui.focus.param，充电段刷新。
+             实际出岛还需要小米开放平台开通「小米超级岛」后，在 application 里补：
+             <meta-data android:name="com.xiaomi.xms.APP_ID" android:value="平台分配的 App ID" />
+             没配时系统鉴权返回 -300 scope mismatch，自动退回普通常驻通知。 -->
+        <service
+            android:name=".ChargeIslandService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
