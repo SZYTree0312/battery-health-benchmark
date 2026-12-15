@@ -759,6 +759,7 @@ FocusPlugin: removeByKey ...
 XMS 返回 `pkgInfos=[HttpPkgInfo(... clientId=null ...)]`、`scopeInfos=[]` ——
 本应用没在 dev.mi.com 注册、没开通「小米超级岛」、没配 `com.xiaomi.xms.APP_ID`，
 设备也没进白名单。第三方应用出岛必须过这一关，root/Xposed 绕过不在本 App 范围内。
+日志与复现条件记在 [issue #5](https://github.com/SZYTree0312/battery-health-benchmark/issues/5)。
 
 所以正式代码加了 `hasXiaomiAppId` 闸门：没配 App ID 时不再挂 focus 参数，避免每次
 通知都打一轮注定失败的鉴权（也会让系统反复 remove / 重建焦点通知），直接走普通常驻通知。
