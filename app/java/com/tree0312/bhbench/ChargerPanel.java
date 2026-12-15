@@ -330,6 +330,10 @@ final class ChargerPanel {
 
         int curUa = bm != null
                 ? bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) : 0;
+        // 顺手读库仑计：90 秒体检本身就是连续充电段，能现场校验 CURRENT_NOW 偏差。
+        int ccUah = bm != null
+                ? bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
+                : Integer.MIN_VALUE;
 
         ChargerProbe.Point p = new ChargerProbe.Point();
         p.tMs = System.currentTimeMillis();
@@ -340,6 +344,8 @@ final class ChargerPanel {
         p.status = statusName(st);
         p.plugged = plugged > 0;
         p.pWatt = p.plugged ? Math.abs(p.vbat * p.ibat) : 0;
+        p.counterMah = (ccUah != Integer.MIN_VALUE && ccUah > 0)
+                ? ccUah / 1000.0 : -1;
         return p;
     }
 
@@ -488,6 +494,28 @@ final class ChargerPanel {
             addLine(resultBox, direct, 12, pal.good, 6);
         }
         addLine(resultBox, SysfsProbe.describe(lastSysfs), 11, pal.textTertiary, 6);
+
+        // 库仑计校验（v0.5.7）
+        sectionTitle("库仑计校验", resultBox);
+        if (r.counterAuditOk) {
+            double dev = (r.counterRatio - 1.0) * 100.0;
+            addLine(resultBox, String.format(Locale.US,
+                    "读数均流 %.2f A / 库仑计 %.2f A → 比值 %.3f（读数%s %.0f%%）",
+                    r.readingMeanMa / 1000.0, r.counterMeanMa / 1000.0,
+                    r.counterRatio, dev < 0 ? "偏低" : "偏高", Math.abs(dev)),
+                    12, Math.abs(dev) >= 5 ? pal.warn : pal.good, 6);
+            addLine(resultBox, Math.abs(dev) < 5
+                            ? "两者基本一致：这次 CURRENT_NOW 读数没有明显比例偏差，上面的功率可以直接看。"
+                            : "上面峰值/稳态功率按 CURRENT_NOW 读数算出，同样" +
+                              (dev < 0 ? "偏低" : "偏高") + "这一比例；同一台手机对比不同充电器"
+                              + "不受影响，要估绝对功率得按这个比值折算。",
+                    11, pal.textTertiary, 4);
+        } else {
+            addLine(resultBox, "这次无法校验："
+                            + (r.counterAuditNote.isEmpty()
+                                    ? "库仑计数据不可用" : r.counterAuditNote),
+                    11, pal.textTertiary, 6);
+        }
 
         // 说明边界
         TextView caveat = new TextView(act);
@@ -860,14 +888,15 @@ final class ChargerPanel {
             File f = new File(probes, "probe_" + stamp + ".csv");
 
             try (BufferedWriter out = new BufferedWriter(new FileWriter(f, false))) {
-                out.write("t_s,vbat_v,ibat_a,temp_c,soc_pct,status,p_watt,plugged\n");
+                out.write("t_s,vbat_v,ibat_a,temp_c,soc_pct,status,p_watt,plugged,counter_mah\n");
                 for (ChargerProbe.Point p : points) {
                     // 表头顺序是 temp_c,soc_pct —— 旧版把这两个值写反了，顺手对齐。
-                    // 末尾 plugged 列别漏：格式串少一个 %d 的话 String.format 不报错，
+                    // 末尾各列别漏：格式串少一个占位符的话 String.format 不报错，
                     // 只是静默丢掉这个参数，导出的 CSV 会缺列。
-                    out.write(String.format(Locale.US, "%.2f,%.3f,%.3f,%.1f,%d,%s,%.2f,%d%n",
+                    out.write(String.format(Locale.US,
+                            "%.2f,%.3f,%.3f,%.1f,%d,%s,%.2f,%d,%.1f%n",
                             p.tMs / 1000.0, p.vbat, p.ibat, p.tempC, p.soc,
-                            p.status, p.pWatt, p.plugged ? 1 : 0));
+                            p.status, p.pWatt, p.plugged ? 1 : 0, p.counterMah));
                 }
             }
         } catch (Exception ignored) {

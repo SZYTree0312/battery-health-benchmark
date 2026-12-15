@@ -25,6 +25,11 @@ STEP_MIN_REL = 0.15
 STEP_MERGE_MS = 1500
 CHARGER_EFFICIENCY = 0.88
 
+# 库仑计校验（v0.5.7）：只在连续、够长的充电段里做，避免 1 mAh 量化带偏比值
+AUDIT_MIN_CC_MAH = 20.0
+AUDIT_MIN_S = 30.0
+AUDIT_MAX_GAP_MS = 3000.0
+
 
 @dataclass
 class ProbePoint:
@@ -39,6 +44,8 @@ class ProbePoint:
     # 把放电电流读成一个正的「充电功率」。
     plugged: bool = False
     p_watt: float = 0.0
+    # 体检时顺手读的库仑计剩余电荷（mAh）；读不到为 -1
+    counter_mah: float = -1.0
 
     def __post_init__(self) -> None:
         if self.p_watt == 0.0:
@@ -61,6 +68,14 @@ class ProbeResult:
     avg_temp: float = 0.0
     peak_temp: float = 0.0
     peak_early: bool = False
+    # ---- 库仑计校验（v0.5.7）
+    counter_audit_ok: bool = False
+    counter_audit_note: str = ""
+    counter_mah: float = 0.0      # 有效充电段内 |ΔCC|
+    integral_mah: float = 0.0     # 有效充电段内 ∫|I|dt
+    reading_mean_ma: float = 0.0
+    counter_mean_ma: float = 0.0
+    counter_ratio: float = 0.0    # ∫|I|dt / |ΔCC|
 
 
 def _median(v: Sequence[float]) -> float:
@@ -170,6 +185,8 @@ def analyze(pts: Sequence[ProbePoint]) -> ProbeResult:
         wh += (use[i - 1].p_watt + use[i].p_watt) / 2.0 * dt / 3600.0
     r.energy_wh = wh
 
+    _audit_counter(use, r)
+
     r.step_events = detect_steps(use)
     r.steps = len(r.step_events)
 
@@ -177,6 +194,58 @@ def analyze(pts: Sequence[ProbePoint]) -> ProbeResult:
     if not r.valid:
         r.note = "已经充满或功率太小，测不出充电器能力"
     return r
+
+
+def _audit_counter(use: Sequence[ProbePoint], r: ProbeResult) -> None:
+    """库仑计交叉校验（v0.5.7），与 Java 侧 ChargerProbe.auditCounter 逐字对齐。
+
+    充电器体检的功率来自 V × CURRENT_NOW，而真机常亮验证给出 ∫I/ΔCC ≈ 0.84。
+    体检本身就是 90 秒连续充电段，顺手读 CHARGE_COUNTER 就能现场算比值。
+
+    只做诊断，不改写 peak_w / steady_w —— 整段平均比值套到峰值上仍只是估计。
+    库仑计 1 mAh 分辨率：要求时长 ≥30 秒、|ΔCC| ≥20 mAh、相邻点 ≤3 秒。
+    """
+    if len(use) < 2:
+        r.counter_audit_note = "采样点太少"
+        return
+    if use[0].counter_mah < 0:
+        r.counter_audit_note = "这台设备读不到库仑计（CHARGE_COUNTER）"
+        return
+    max_gap = 0.0
+    for a, b in zip(use, use[1:]):
+        if b.counter_mah < 0:
+            r.counter_audit_note = "这台设备读不到库仑计（CHARGE_COUNTER）"
+            return
+        max_gap = max(max_gap, b.t_ms - a.t_ms)
+    duration_s = (use[-1].t_ms - use[0].t_ms) / 1000.0
+    if duration_s < AUDIT_MIN_S:
+        r.counter_audit_note = f"有效充电时长不足 {AUDIT_MIN_S:.0f} 秒，库仑计校验样本太短"
+        return
+    if max_gap > AUDIT_MAX_GAP_MS:
+        r.counter_audit_note = (
+            f"采样有空档（最长 {max_gap / 1000.0:.1f} 秒），这次不做库仑计校验")
+        return
+    dcc = abs(use[-1].counter_mah - use[0].counter_mah)
+    if dcc < AUDIT_MIN_CC_MAH:
+        r.counter_audit_note = (
+            f"库仑计只变化了 {dcc:.0f} mAh（需 ≥{AUDIT_MIN_CC_MAH:.0f}），分辨率不够校验")
+        return
+    q = 0.0
+    for a, b in zip(use, use[1:]):
+        dt = (b.t_ms - a.t_ms) / 1000.0
+        if dt <= 0:
+            continue
+        q += (abs(a.ibat) + abs(b.ibat)) / 2.0 * dt / 3.6  # A·s → mAh
+    if q <= 0:
+        r.counter_audit_note = "电流读数全为 0，无法校验"
+        return
+    r.counter_audit_ok = True
+    r.counter_audit_note = ""
+    r.counter_mah = dcc
+    r.integral_mah = q
+    r.counter_ratio = q / dcc
+    r.reading_mean_ma = q * 3600.0 / duration_s
+    r.counter_mean_ma = dcc * 3600.0 / duration_s
 
 
 # ---------------------------------------------------------------- 协议推断
@@ -286,6 +355,7 @@ def load_probe_csv(path: str) -> list[ProbePoint]:
                 # 靠小数点在哪一侧就能无损认出来。
                 if "." not in temp_raw and "." in soc_raw:
                     temp_raw, soc_raw = soc_raw, temp_raw
+                counter_mah = float(p[8]) if len(p) > 8 else -1.0
                 out.append(ProbePoint(
                     t_ms=float(p[0]) * 1000.0,
                     vbat=float(p[1]),
@@ -295,6 +365,7 @@ def load_probe_csv(path: str) -> list[ProbePoint]:
                     status=st,
                     plugged=plugged,
                     p_watt=float(p[6]),
+                    counter_mah=counter_mah,
                 ))
             except ValueError:
                 continue
