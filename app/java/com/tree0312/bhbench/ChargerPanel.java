@@ -225,7 +225,8 @@ final class ChargerPanel {
         root.addView(Ui.buttonRow(act, S2, export, clear));
 
         TextView archiveHint = new TextView(act);
-        archiveHint.setText("只保留最近 12 次，更早的会在存新记录时被挤掉。"
+        archiveHint.setText("最多保留 12 个充电器条目；同款重测会合并更新、不占新槽位，"
+                + "更早的条目会在存新记录时被挤掉。"
                 + "记录在应用私有目录，卸载即消失，要留的先导出 CSV。");
         archiveHint.setTextSize(11);
         archiveHint.setTextColor(pal.textTertiary);
@@ -547,13 +548,13 @@ final class ChargerPanel {
                 .setView(et)
                 .setPositiveButton("保存", (d, w) -> {
                     String name = et.getText().toString().trim();
-                    saveEntry(name.isEmpty() ? "未命名" : name);
+                    onNameChosen(name.isEmpty() ? "未命名" : name);
                 })
                 .setNegativeButton("取消", null)
                 .show();
     }
 
-    private void saveEntry(String name) {
+    private ChargerStore.Entry freshEntry(String name) {
         ChargerStore.Entry e = new ChargerStore.Entry();
         e.ts = System.currentTimeMillis();
         e.name = name;
@@ -561,10 +562,125 @@ final class ChargerPanel {
         e.steadyW = lastResult.steadyW;
         e.tier = lastGuess != null ? lastGuess.tier : "";
         e.durationS = lastResult.durationMs / 1000;
-        ChargerStore.add(act, e);
+        e.runs = 1;
+        return e;
+    }
 
+    private String currentTier() {
+        return lastGuess != null ? lastGuess.tier : "";
+    }
+
+    /**
+     * 保存前的同款判断（v0.5.8）。
+     *
+     * 手机读不到充电器的 VID/PID/序列号，只看电学结果不能唯一识别型号 ——
+     * 所以同名（且非「未命名」）按确定性同款询问是否更新；异名近似只给
+     * 「疑似同款」建议，绝不自动覆盖。
+     */
+    private void onNameChosen(String name) {
+        if (lastResult == null) return;
+        List<ChargerStore.Entry> all = ChargerStore.load(act);
+
+        List<ChargerStore.Entry> same = new ArrayList<>();
+        if (ChargerMatch.validName(name)) {
+            for (ChargerStore.Entry e : all) {
+                if (ChargerMatch.sameName(e.name, name)) same.add(e);
+            }
+        }
+        if (!same.isEmpty()) {
+            showExactDialog(name, same);
+            return;
+        }
+
+        ChargerStore.Entry best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (ChargerStore.Entry e : all) {
+            if (!ChargerMatch.similar(e.peakW, e.steadyW, e.tier,
+                    lastResult.peakW, lastResult.steadyW, currentTier())) continue;
+            double score = ChargerMatch.diffPct(e.peakW, lastResult.peakW)
+                    + ChargerMatch.diffPct(e.steadyW, lastResult.steadyW);
+            if (score < bestScore) {
+                bestScore = score;
+                best = e;
+            }
+        }
+        if (best != null) {
+            showSimilarDialog(name, best);
+        } else {
+            commitNew(name);
+        }
+    }
+
+    private void showExactDialog(final String name, final List<ChargerStore.Entry> same) {
+        int runs = 0;
+        double peak = 0, steadySum = 0;
+        for (ChargerStore.Entry e : same) {
+            int r = Math.max(1, e.runs);
+            runs += r;
+            steadySum += e.steadyW * r;
+            peak = Math.max(peak, e.peakW);
+        }
+        final double steady = runs > 0 ? steadySum / runs : 0;
+        final ChargerStore.Entry fresh = freshEntry(name);
+
+        new AlertDialog.Builder(act)
+                .setTitle("已有同名记录「" + name + "」")
+                .setMessage(String.format(Locale.US,
+                        "档案里已有 %d 次同名体检：峰值 %.1f W / 稳态 %.1f W。\n"
+                                + "本次：峰值 %.1f W / 稳态 %.1f W。\n\n"
+                                + "「更新已有」会把这次合并进已有记录（峰值取最好、"
+                                + "稳态按次数平均、次数累加），不再新增重复条目。",
+                        runs, peak, steady, fresh.peakW, fresh.steadyW))
+                .setPositiveButton("更新已有", (d, w) -> commitMerge(same, fresh, name))
+                .setNeutralButton("另存一条", (d, w) -> commitNew(name))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showSimilarDialog(final String name, final ChargerStore.Entry target) {
+        final ChargerStore.Entry fresh = freshEntry(name);
+        final String resultName = ChargerMatch.validName(target.name) ? target.name : name;
+        String tierNote = (!fresh.tier.isEmpty() && !target.tier.isEmpty()
+                && fresh.tier.equals(target.tier))
+                ? "\n档位相同：" + fresh.tier : "";
+        String msg = String.format(Locale.US,
+                "这次结果和已有「%s」很接近：\n"
+                        + "峰值 %.1f vs %.1f W（差 %.1f%%）\n"
+                        + "稳态 %.1f vs %.1f W（差 %.1f%%）%s\n\n"
+                        + "手机读不到充电器的 VID/PID / 序列号，电学特征不能唯一识别型号 —— "
+                        + "同瓦数不同充电器也可能很像。确认是同一款就更新已有记录；"
+                        + "不是就另存为新充电器。",
+                target.name,
+                fresh.peakW, target.peakW, ChargerMatch.diffPct(fresh.peakW, target.peakW),
+                fresh.steadyW, target.steadyW,
+                ChargerMatch.diffPct(fresh.steadyW, target.steadyW), tierNote);
+
+        new AlertDialog.Builder(act)
+                .setTitle("可能是同一款充电器")
+                .setMessage(msg)
+                .setPositiveButton("更新这条", (d, w) -> {
+                    List<ChargerStore.Entry> one = new ArrayList<>();
+                    one.add(target);
+                    commitMerge(one, fresh, resultName);
+                })
+                .setNeutralButton("另存新充电器", (d, w) -> commitNew(name))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void commitNew(String name) {
+        ChargerStore.Entry e = freshEntry(name);
+        ChargerStore.add(act, e);
         String cmp = ChargerStore.compareWithPrevious(act, e);
         toast(cmp == null ? "已保存「" + name + "」" : "已保存 · " + cmp);
+        reloadArchive();
+    }
+
+    private void commitMerge(List<ChargerStore.Entry> targets,
+                             ChargerStore.Entry fresh, String resultName) {
+        ChargerStore.Entry merged = ChargerStore.mergeWithNew(act, targets, fresh, resultName);
+        toast(String.format(Locale.US, "已更新「%s」· 共 %d 次（峰值 %.1f / 稳态 %.1f W）",
+                merged.name, merged.runs, merged.peakW, merged.steadyW));
         reloadArchive();
     }
 
@@ -584,16 +700,18 @@ final class ChargerPanel {
         List<ChargerStore.Entry> all = ChargerStore.load(act);
         if (archiveHead == null) return;
 
+        int totalRuns = 0;
+        for (ChargerStore.Entry e : all) totalRuns += Math.max(1, e.runs);
         archiveHead.setText(all.isEmpty()
                 ? "还没有记录。插上充电器跑一次 90 秒，点「保存这次结果」就会出现在这里。"
                 : String.format(Locale.US, "共 %d 次体检 · %d 个充电器",
-                        all.size(), group(all).size()));
+                        totalRuns, group(all).size()));
 
         renderCompare(all);
         renderArchiveList(all);
     }
 
-    /** 按名字聚合。峰值取该充电器跑出过的最好一次，稳态取平均。 */
+    /** 按名字聚合。峰值取该充电器跑出过的最好一次，稳态按次数加权平均。 */
     private Map<String, Group> group(List<ChargerStore.Entry> all) {
         Map<String, Group> out = new LinkedHashMap<>();
         for (ChargerStore.Entry e : all) {
@@ -603,17 +721,18 @@ final class ChargerPanel {
                 g.name = e.name;
                 out.put(e.name, g);
             }
-            g.count++;
+            int r = Math.max(1, e.runs);
+            g.runs += r;
             g.peak = Math.max(g.peak, e.peakW);
-            g.steadySum += e.steadyW;
+            g.steadySum += e.steadyW * r;
         }
-        for (Group g : out.values()) g.steady = g.steadySum / Math.max(1, g.count);
+        for (Group g : out.values()) g.steady = g.steadySum / Math.max(1, g.runs);
         return out;
     }
 
     private static class Group {
         String name;
-        int count;
+        int runs;
         double peak;
         double steady;
         double steadySum;
@@ -656,7 +775,7 @@ final class ChargerPanel {
             LinearLayout row = new LinearLayout(act);
             row.setOrientation(LinearLayout.HORIZONTAL);
             TextView name = new TextView(act);
-            name.setText(g.name + (g.count > 1 ? "  ×" + g.count : ""));
+            name.setText(g.name + (g.runs > 1 ? "  ×" + g.runs : ""));
             name.setTextSize(13);
             name.setTypeface(Typeface.DEFAULT_BOLD);
             name.setTextColor(pal.textPrimary);
@@ -771,12 +890,18 @@ final class ChargerPanel {
             }
 
             double keep = e.peakW > 0 ? e.steadyW / e.peakW * 100 : 0;
-            TextView nums = new TextView(act);
-            nums.setText(String.format(Locale.US,
+            String numsText = String.format(Locale.US,
                     "峰值 %.1f W   稳态 %.1f W   保持 %.0f%%   %d 秒",
-                    e.peakW, e.steadyW, keep, e.durationS));
+                    e.peakW, e.steadyW, keep, e.durationS);
+            if (e.runs > 1) {
+                numsText += String.format(Locale.US,
+                        "\n共 %d 次体检：峰值取最好、稳态按次数平均", e.runs);
+            }
+            TextView nums = new TextView(act);
+            nums.setText(numsText);
             nums.setTextSize(12);
             nums.setTextColor(pal.textSecondary);
+            nums.setLineSpacing(dp(3), 1f);
             nums.setPadding(0, dp(S3), 0, 0);
             card.addView(nums);
 
@@ -784,6 +909,7 @@ final class ChargerPanel {
             ops.setOrientation(LinearLayout.HORIZONTAL);
             ops.setPadding(0, dp(S3), 0, 0);
             ops.addView(action("重命名", pal.accent, v -> showRename(e)));
+            ops.addView(action("合并", pal.accent, v -> showMergePicker(e)));
             ops.addView(action("删除", pal.bad, v -> confirmDelete(e)));
             card.addView(ops);
 
@@ -800,6 +926,39 @@ final class ChargerPanel {
         tv.setPadding(0, dp(S1), dp(S5), dp(S1));
         tv.setOnClickListener(l);
         return tv;
+    }
+
+    /** 手动合并：自动推测漏掉或阈值没覆盖时，用户自己指定并入哪条。 */
+    private void showMergePicker(final ChargerStore.Entry e) {
+        List<ChargerStore.Entry> all = ChargerStore.load(act);
+        final List<ChargerStore.Entry> others = new ArrayList<>();
+        for (ChargerStore.Entry x : all) if (x.ts != e.ts) others.add(x);
+        if (others.isEmpty()) {
+            toast("没有其他记录可合并");
+            return;
+        }
+        final String[] labels = new String[others.size()];
+        for (int i = 0; i < others.size(); i++) {
+            ChargerStore.Entry o = others.get(i);
+            labels[i] = String.format(Locale.US, "%s · 峰值 %.1f / 稳态 %.1f W%s",
+                    o.name, o.peakW, o.steadyW,
+                    o.runs > 1 ? " · " + o.runs + " 次" : "");
+        }
+        new AlertDialog.Builder(act)
+                .setTitle("把「" + e.name + "」合并到哪条？")
+                .setItems(labels, (d, which) -> {
+                    ChargerStore.Entry t = others.get(which);
+                    String keepName = ChargerMatch.validName(t.name) ? t.name : e.name;
+                    List<ChargerStore.Entry> pair = new ArrayList<>();
+                    pair.add(e);
+                    pair.add(t);
+                    ChargerStore.Entry merged = ChargerStore.mergeExisting(act, pair, keepName);
+                    toast(String.format(Locale.US, "已合并为「%s」· 共 %d 次",
+                            merged.name, merged.runs));
+                    reloadArchive();
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void showRename(ChargerStore.Entry e) {
